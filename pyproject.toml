@@ -10,13 +10,14 @@ requires-python = ">=3.12"
 dependencies = [
     "cryptography>=42",
     "argon2-cffi>=23.1",
+    "winfspy>=0.7; sys_platform == 'win32'",
 ]
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "hypothesis>=6"]
 
 [tool.setuptools]
-packages = ["mlref"]
+packages = ["mlref", "mlvfs", "mlsession", "gui"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

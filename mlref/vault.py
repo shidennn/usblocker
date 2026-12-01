@@ -51,9 +51,18 @@ class Credentials:
     keyfiles: tuple[KeyFile, ...] = ()
     password: str | None = None
     recovery_key: bytes | None = None
+    # Optional cache mapping (key_id, pw_salt, argon_m_kib, argon_t) -> derived K_pw (32 bytes)
+    # Populated during a session or loaded via DPAPI+USB-entropy to avoid repeating Argon2id
+    # across multiple vaults on the same session/device.
+    precomputed_k_pw: dict[tuple[bytes, bytes, int, int], bytes] = field(default_factory=dict)
 
     def __repr__(self) -> str:
-        return f"Credentials(keyfiles={list(self.keyfiles)}, password={'***' if self.password else None}, recovery={'***' if self.recovery_key else None})"
+        return (
+            f"Credentials(keyfiles={list(self.keyfiles)}, "
+            f"password={'***' if self.password else None}, "
+            f"recovery={'***' if self.recovery_key else None}, "
+            f"cached={len(self.precomputed_k_pw)})"
+        )
 
 
 # --- slots -----------------------------------------------------------------
@@ -131,6 +140,7 @@ def make_slot(vault_id: bytes, vmk: bytes, slot_type: int, *, keyfile: KeyFile |
 
 
 def try_unwrap(vault_id: bytes, slot: Slot, creds: Credentials, policy: KdfPolicy) -> bytes | None:
+    computed_cache_entry: tuple[tuple[bytes, bytes, int, int], bytes] | None = None
     if slot.slot_type == SLOT_RECOVERY:
         if creds.recovery_key is None:
             return None
@@ -140,18 +150,25 @@ def try_unwrap(vault_id: bytes, slot: Slot, creds: Credentials, policy: KdfPolic
         if kf is None:
             return None
         if slot.slot_type == SLOT_USB_PASSWORD:
-            if not creds.password:
-                return None
-            policy.check(slot.argon_m_kib, slot.argon_t)  # BEFORE running Argon2id
-            k_pw = argon2id(normalize_password(creds.password), slot.pw_salt, slot.argon_m_kib, slot.argon_t)
+            cache_key = (slot.key_id, slot.pw_salt, slot.argon_m_kib, slot.argon_t)
+            k_pw = creds.precomputed_k_pw.get(cache_key)
+            if k_pw is None:
+                if not creds.password:
+                    return None
+                policy.check(slot.argon_m_kib, slot.argon_t)  # BEFORE running Argon2id
+                k_pw = argon2id(normalize_password(creds.password), slot.pw_salt, slot.argon_m_kib, slot.argon_t)
+                computed_cache_entry = (cache_key, k_pw)
             ikm = kf.k_usb + k_pw
         else:
             ikm = kf.k_usb
     kek = _kek(vault_id, slot.slot_type, slot.slot_salt, ikm)
     try:
-        return aead_decrypt(kek, slot.wrap_nonce, slot.wrapped_vmk, L_SLOT + vault_id + slot.params_bytes())
+        vmk = aead_decrypt(kek, slot.wrap_nonce, slot.wrapped_vmk, L_SLOT + vault_id + slot.params_bytes())
     except IntegrityError:
         return None
+    if computed_cache_entry is not None:
+        creds.precomputed_k_pw[computed_cache_entry[0]] = computed_cache_entry[1]
+    return vmk
 
 
 # --- vault -----------------------------------------------------------------
@@ -183,6 +200,11 @@ class OpenVault:
 
     def __repr__(self) -> str:
         return f"OpenVault(vault_id={self.header.vault_id.hex()}, epoch={self.header.epoch}, files={len(self.manifest.files)})"
+
+    def wipe(self) -> None:
+        """Drop references to secret key material and manifest entries."""
+        self.vmk = b""
+        self.manifest = Manifest.empty()
 
 
 def manifest_key(vmk: bytes, vault_id: bytes) -> bytes:
